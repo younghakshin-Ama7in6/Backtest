@@ -13,6 +13,11 @@ A personal portfolio backtesting site, similar to testfol.io, built with Streaml
 - Keep principal in income assets (e.g. SGOV, DIVO) and route every payout into growth assets (e.g. QQQ)
 - Compare against a lump-sum benchmark; monthly and yearly payout breakdown
 
+**Weekday DCA**
+- Buy the same dollar amount of one ticker every Monday vs. every Tuesday … vs. every Friday (weekly or every 2 weeks)
+- Compare IRR, average cost per share and value per $1 invested; see how the gap evolves over time
+- Year-by-year table showing which weekday had the cheapest average buy price
+
 Data comes from Yahoo Finance via `yfinance`. Taxes and fees are not modeled. Past performance does not guarantee future results.
 
 ---

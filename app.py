@@ -7,7 +7,8 @@ Install:  pip install -r requirements.txt
 Modes
   1) Portfolio Backtest : compare up to 3 portfolios, contributions, rebalancing, dividends
   2) Income -> Growth   : hold an income portfolio, use its payouts to buy a growth portfolio
-  3) Methodology
+  3) Weekday DCA       : compare buying the same amount every Monday vs Tuesday … vs Friday
+  4) Methodology
 
 Data: Yahoo Finance (yfinance). Taxes and fees are not modeled. Past performance does not
 guarantee future results.
@@ -466,7 +467,7 @@ def side_h(text):
 with st.sidebar:
     st.markdown(f'<div class="bt-brand" style="margin-top:-0.5rem">📈 Backtest Lab</div>',
                 unsafe_allow_html=True)
-    mode = st.radio("Mode", ["Portfolio Backtest", "Income → Growth", "Methodology"],
+    mode = st.radio("Mode", ["Portfolio Backtest", "Income → Growth", "Weekday DCA", "Methodology"],
                     label_visibility="collapsed")
 
 
@@ -727,7 +728,216 @@ def run_income_mode():
 
 
 # ===========================================================================
-# Mode 3: Methodology
+# Mode 3: Weekday DCA comparison
+# ===========================================================================
+
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
+WD_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri"]
+
+
+def weekday_buy_positions(idx, weekday, step_days=7):
+    """Index positions of buys: every `step_days` on `weekday`; holidays roll to the next trading day."""
+    first, last = idx[0], idx[-1]
+    start = first + pd.Timedelta(days=(weekday - first.weekday()) % 7)
+    targets = pd.date_range(start, last, freq=f"{step_days}D")
+    pos = idx.searchsorted(targets)
+    return np.unique(pos[pos < len(idx)])
+
+
+def sim_dca_single(C, D, buy_pos, amount, reinvest=True):
+    T = len(C)
+    buy = np.zeros(T, bool)
+    buy[buy_pos] = True
+    sh, cash, invested = 0.0, 0.0, 0.0
+    val, inv, bought = np.empty(T), np.empty(T), np.zeros(T)
+    for t in range(T):
+        if sh > 0 and D[t] > 0:
+            if reinvest:
+                sh += sh * D[t] / C[t]
+            else:
+                cash += sh * D[t]
+        if buy[t]:
+            bought[t] = amount / C[t]
+            sh += bought[t]
+            invested += amount
+        val[t] = sh * C[t] + cash
+        inv[t] = invested
+    return val, inv, bought
+
+
+def run_weekday_mode():
+    with st.sidebar:
+        with st.form("wd_form", border=False):
+            side_h("Ticker")
+            ticker = st.text_input("Ticker", "QQQ", label_visibility="collapsed")
+            side_h("Purchase")
+            c1, c2 = st.columns(2)
+            amount = c1.number_input("Amount ($)", 1.0, 1e7, 100.0, step=50.0)
+            every = c2.selectbox("Every", ["Week", "2 weeks"])
+            dmode = st.selectbox("Dividends", ["Reinvest", "Keep as cash"], key="wd_div")
+            side_h("Period")
+            s3 = st.date_input("Start", date(2010, 1, 1), min_value=date(1970, 1, 1), key="s3")
+            e3 = st.date_input("End", date.today(), min_value=date(1970, 1, 1), key="e3")
+            run = st.form_submit_button("Run comparison  ▶", type="primary", width="stretch")
+
+    if run:
+        try:
+            tk = ticker.strip().upper()
+            if not tk:
+                raise ValueError("Enter a ticker.")
+            if s3 >= e3:
+                raise ValueError("Start date must be before end date.")
+            with st.spinner("Loading market data…"):
+                close, div, notes = load_panel([tk], s3, e3)
+            idx = close.index
+            C, D = close[tk].to_numpy(), div[tk].to_numpy()
+            step = 7 if every == "Week" else 14
+            runs = {}
+            for wd, name in enumerate(WD_SHORT):
+                pos = weekday_buy_positions(idx, wd, step)
+                val, inv, bought = sim_dca_single(C, D, pos, amount, dmode == "Reinvest")
+                runs[name] = dict(val=pd.Series(val, index=idx), inv=pd.Series(inv, index=idx),
+                                  bought=pd.Series(bought, index=idx), pos=pos)
+            st.session_state["wd"] = dict(runs=runs, tk=tk, amount=amount, every=every, notes=notes)
+        except Exception as e:
+            st.session_state.pop("wd", None)
+            st.error(str(e))
+
+    S = st.session_state.get("wd")
+    if not S:
+        header("Weekday DCA", "Does the day of the week you buy on matter?")
+        empty_state("Pick a ticker and a weekly amount in the sidebar, then press <b>Run comparison</b>.<br>"
+                    "The same amount is bought every Monday, every Tuesday, … every Friday, and the five "
+                    "results are compared.")
+        return
+
+    runs, tk = S["runs"], S["tk"]
+    idx = next(iter(runs.values()))["val"].index
+    years = (idx[-1] - idx[0]).days / 365.25
+    header(f"Weekday DCA · {tk}",
+           f"{idx[0].date()} → {idx[-1].date()} · {years:.1f} yrs · ${S['amount']:,.0f} every "
+           f"{'week' if S['every'] == 'Week' else '2 weeks'}")
+    for n in S["notes"]:
+        st.info(n)
+
+    # ---- per-weekday stats
+    stats = {}
+    for name, r in runs.items():
+        buys = r["bought"][r["bought"] > 0]
+        final, invested = r["val"].iloc[-1], r["inv"].iloc[-1]
+        flows_d = list(buys.index) + [idx[-1]]
+        flows_a = [-S["amount"]] * len(buys) + [final]
+        stats[name] = dict(final=final, invested=invested, profit=final - invested,
+                           ret=final / invested - 1, irr=xirr(flows_d, flows_a),
+                           avg_cost=invested / buys.sum(), n=len(buys),
+                           per_dollar=final / invested)
+    irrs = pd.Series({k: v["irr"] for k, v in stats.items()})
+    pdl = pd.Series({k: v["per_dollar"] for k, v in stats.items()})
+    best, worst = irrs.idxmax(), irrs.idxmin()
+    spread_pp = (irrs.max() - irrs.min()) * 100
+    spread_val = (pdl.max() / pdl.min() - 1)
+
+    # ---- by-year cheapest average cost
+    yearly = {}
+    for name, r in runs.items():
+        b = r["bought"]
+        amt = (b > 0) * S["amount"]
+        g = pd.DataFrame({"amt": amt, "sh": b}).groupby(b.index.year).sum()
+        yearly[name] = g["amt"] / g["sh"]
+    ytab = pd.DataFrame(yearly).dropna()
+    winners = ytab.idxmin(axis=1)
+    wins = winners.value_counts().reindex(WD_SHORT, fill_value=0)
+
+    kpi_cards([
+        ("Best weekday", WEEKDAYS[WD_SHORT.index(best)], f"IRR {pct(irrs[best])}", "pos"),
+        ("Worst weekday", WEEKDAYS[WD_SHORT.index(worst)], f"IRR {pct(irrs[worst])}", "neg"),
+        ("IRR spread", f"{spread_pp:.2f} pp", "best minus worst, per year", ""),
+        ("Ending value gap", pct(spread_val), "best vs worst, per $ invested", ""),
+        ("Most years cheapest", f"{wins.idxmax()} · {wins.max()}/{len(ytab)}",
+         "lowest average buy price", ""),
+    ])
+
+    t1, t2, t3 = st.tabs(["Summary", "Over time", "By year"])
+
+    with t1:
+        fig = go.Figure(go.Bar(
+            x=WD_SHORT, y=irrs.reindex(WD_SHORT),
+            marker_color=[PALETTE[0] if d == best else (NEG if d == worst else "#475569") for d in WD_SHORT],
+            text=[pct(irrs[d]) for d in WD_SHORT], textposition="outside",
+            textfont=dict(family="JetBrains Mono, monospace", color=TEXT)))
+        lo, hi = irrs.min(), irrs.max()
+        pad = max((hi - lo) * 0.8, 0.002)
+        fig.update_yaxes(range=[lo - pad, hi + pad])
+        chart(fig, "Annualized return (IRR) by purchase day — note the zoomed axis", yfmt=".2%", height=360)
+
+        rows = [("Purchases", lambda s: f"{s['n']:,}", None),
+                ("Total invested", lambda s: money(s["invested"]), None),
+                ("Ending value", lambda s: money(s["final"]), None),
+                ("Profit", lambda s: money(s["profit"]), None),
+                ("Total return", lambda s: pct(s["ret"]), "ret"),
+                ("IRR (annualized)", lambda s: pct(s["irr"]), "irr"),
+                ("Average cost / share", lambda s: f"${s['avg_cost']:,.2f}", "avg_cost"),
+                ("Value per $1 invested", lambda s: f"${s['per_dollar']:,.4f}", "per_dollar")]
+        head = "<th>Metric</th>" + "".join(f"<th>{d}</th>" for d in WD_SHORT)
+        body = []
+        for label, f, key in rows:
+            cells = []
+            if key:
+                col = pd.Series({d: stats[d][key] for d in WD_SHORT})
+                good, bad = (col.idxmin(), col.idxmax()) if key == "avg_cost" else (col.idxmax(), col.idxmin())
+            for d in WD_SHORT:
+                cls = ""
+                if key and good != bad:
+                    cls = "pos" if d == good else ("neg" if d == bad else "")
+                cells.append(f'<td class="{cls}">{f(stats[d])}</td>')
+            body.append(f"<tr><td>{label}</td>{''.join(cells)}</tr>")
+        st.markdown(table_html(head, "".join(body)), unsafe_allow_html=True)
+        st.markdown('<div class="bt-note">Green = best, red = worst in each row. Buys execute at the close; '
+                    'if the market is closed that day, the buy happens on the next trading day. '
+                    'Purchase counts can differ by one or two because of start/end dates, so compare the '
+                    'normalized rows (return, IRR, average cost, value per $1) rather than dollar totals.</div>', unsafe_allow_html=True)
+
+    with t2:
+        vals = pd.DataFrame({d: runs[d]["val"] for d in WD_SHORT})
+        invs = pd.DataFrame({d: runs[d]["inv"] for d in WD_SHORT})
+        ok = (invs > 0).all(axis=1)
+        # sample at week end, once all five days have bought, so the line isn't a daily sawtooth
+        per_dollar = (vals / invs)[ok].resample("W-FRI").last().dropna().iloc[4:]
+        rel = per_dollar.div(per_dollar.mean(axis=1), axis=0) - 1
+        fig = go.Figure()
+        for i, d in enumerate(WD_SHORT):
+            fig.add_trace(go.Scatter(x=rel.index, y=rel[d], name=d, line=dict(color=PALETTE[i], width=1.5)))
+        fig.add_hline(y=0, line=dict(color=MUTED, width=1, dash="dot"))
+        chart(fig, "Each weekday vs. the 5-day average (value per $ invested)", yfmt=".2%", height=400)
+        fig = go.Figure()
+        for i, d in enumerate(WD_SHORT):
+            fig.add_trace(go.Scatter(x=vals.index, y=vals[d], name=d, line=dict(color=PALETTE[i], width=1.4)))
+        fig.add_trace(go.Scatter(x=invs.index, y=invs.mean(axis=1), name="Invested",
+                                 line=dict(color=MUTED, dash="dot", width=1.2)))
+        chart(fig, "Portfolio value — the five lines almost overlap", height=380)
+
+    with t3:
+        fig = go.Figure(go.Bar(x=WD_SHORT, y=wins.values, marker_color=PALETTE[0],
+                               text=wins.values, textposition="outside",
+                               textfont=dict(family="JetBrains Mono, monospace", color=TEXT)))
+        chart(fig, f"Years in which each weekday had the lowest average buy price (of {len(ytab)})",
+              yfmt="d", height=320)
+        head = "<th>Year</th>" + "".join(f"<th>{d}</th>" for d in WD_SHORT) + "<th>Cheapest</th>"
+        body = []
+        for y, r in ytab.iloc[::-1].iterrows():
+            lo_d, hi_d = r.idxmin(), r.idxmax()
+            cells = "".join(
+                f'<td class="{"pos" if d == lo_d else ("neg" if d == hi_d else "")}">${r[d]:,.2f}</td>'
+                for d in WD_SHORT)
+            body.append(f"<tr><td>{y}</td>{cells}<td>{lo_d}</td></tr>")
+        st.markdown(table_html(head, "".join(body)), unsafe_allow_html=True)
+        st.markdown('<div class="bt-note">Average price paid per share in each calendar year. '
+                    'If the "cheapest" day keeps changing from year to year, there is no reliable weekday edge.'
+                    '</div>', unsafe_allow_html=True)
+
+
+# ===========================================================================
+# Mode 4: Methodology
 # ===========================================================================
 
 def run_methodology():
@@ -746,6 +956,8 @@ def run_methodology():
 - Fractional shares are allowed. Taxes, commissions and bid–ask spreads are not modeled.
 - **Income → Growth**: payouts from the income portfolio arrive as cash a few trading days after the
   ex-date and immediately buy the growth portfolio. Growth-portfolio dividends are reinvested.
+- **Weekday DCA**: the same dollar amount buys one ticker every Monday, every Tuesday, … every Friday
+  (or every other week). If the market is closed, the buy rolls to the next trading day.
 
 #### Metrics
 - **CAGR** — time-weighted annual growth rate (strips out the effect of contributions).
@@ -766,5 +978,7 @@ if mode == "Portfolio Backtest":
     run_portfolio_mode()
 elif mode == "Income → Growth":
     run_income_mode()
+elif mode == "Weekday DCA":
+    run_weekday_mode()
 else:
     run_methodology()
