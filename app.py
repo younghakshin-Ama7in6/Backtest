@@ -8,7 +8,8 @@ Modes
   1) Portfolio Backtest : compare up to 3 portfolios, contributions, rebalancing, dividends
   2) Income -> Growth   : hold an income portfolio, use its payouts to buy a growth portfolio
   3) Weekday DCA       : compare buying the same amount every Monday vs Tuesday … vs Friday
-  4) Methodology
+  4) Drawdown Monitor  : current drop from all-time high, max drawdown, recovery times, drawdown history
+  5) Methodology
 
 Data: Yahoo Finance (yfinance). Taxes and fees are not modeled. Past performance does not
 guarantee future results.
@@ -451,6 +452,8 @@ def chart(fig, title, yfmt="$,.0f", log=False, height=440):
     )
     fig.update_yaxes(tickformat=yfmt, gridcolor="rgba(148,163,184,0.10)", zeroline=False,
                      type="log" if log else "linear", linecolor=BORDER)
+    if log:  # label only 1-2-5 steps so minor ticks don't pile up
+        fig.update_yaxes(tickformat=("$" if "$" in yfmt else "") + ",~g", dtick="D2")
     fig.update_xaxes(gridcolor="rgba(148,163,184,0.06)", linecolor=BORDER, showspikes=True,
                      spikecolor=MUTED, spikethickness=1, spikedash="dot")
     st.plotly_chart(fig, width="stretch", config={"displaylogo": False})
@@ -467,7 +470,8 @@ def side_h(text):
 with st.sidebar:
     st.markdown(f'<div class="bt-brand" style="margin-top:-0.5rem">📈 Backtest Lab</div>',
                 unsafe_allow_html=True)
-    mode = st.radio("Mode", ["Portfolio Backtest", "Income → Growth", "Weekday DCA", "Methodology"],
+    mode = st.radio("Mode", ["Portfolio Backtest", "Income → Growth", "Weekday DCA", "Drawdown Monitor",
+                             "Methodology"],
                     label_visibility="collapsed")
 
 
@@ -937,7 +941,253 @@ def run_weekday_mode():
 
 
 # ===========================================================================
-# Mode 4: Methodology
+# Mode 4: Drawdown Monitor
+# ===========================================================================
+
+def drawdown_episodes(s):
+    """Every peak -> trough -> recovery cycle in a value series. Ongoing drawdown has recovery=None."""
+    vals, dates = s.to_numpy(), s.index
+    eps = []
+    peak_v, peak_i = vals[0], 0
+    in_dd, trough_v, trough_i = False, vals[0], 0
+    for i in range(1, len(vals)):
+        v = vals[i]
+        if v >= peak_v:
+            if in_dd:
+                eps.append((peak_i, trough_i, i, peak_v, trough_v))
+                in_dd = False
+            peak_v, peak_i = v, i
+        elif not in_dd:
+            in_dd, trough_v, trough_i = True, v, i
+        elif v < trough_v:
+            trough_v, trough_i = v, i
+    if in_dd:
+        eps.append((peak_i, trough_i, None, peak_v, trough_v))
+    rows = []
+    for p, t, r, pv, tv in eps:
+        end = dates[r] if r is not None else dates[-1]
+        rows.append({
+            "peak": dates[p], "trough": dates[t], "recovery": dates[r] if r is not None else None,
+            "depth": tv / pv - 1, "to_bottom": (dates[t] - dates[p]).days,
+            "to_recover": (dates[r] - dates[t]).days if r is not None else None,
+            "length": (end - dates[p]).days,
+        })
+    return pd.DataFrame(rows, columns=["peak", "trough", "recovery", "depth", "to_bottom", "to_recover", "length"])
+
+
+def ticker_drawdown_stats(tk, h, start, total_return, threshold):
+    h = h[h.index >= pd.Timestamp(start)] if start else h
+    if len(h) < 20:
+        raise ValueError(f"Not enough data for {tk} in the selected period.")
+    C, D = h["Close"], h["Dividends"]
+    if total_return:
+        s = ((C + D) / C.shift(1)).fillna(1.0).cumprod()
+    else:
+        s = C.copy()
+    dd = s / s.cummax() - 1
+    eps = drawdown_episodes(s)
+    worst = eps.loc[eps["depth"].idxmin()] if len(eps) else None
+    cur = dd.iloc[-1]
+    ath_date = s.idxmax()
+    last_252 = s.iloc[-252:]
+    return {
+        "ticker": tk, "series": s, "dd": dd, "close": C, "episodes": eps,
+        "first": s.index[0], "last": s.index[-1], "price": C.iloc[-1],
+        "ath_date": ath_date, "cur": cur,
+        "days_since_ath": (s.index[-1] - ath_date).days,
+        "off_52w": s.iloc[-1] / last_252.max() - 1,
+        "mdd": dd.min(), "mdd_peak": worst["peak"] if worst is not None else None,
+        "mdd_trough": worst["trough"] if worst is not None else None,
+        "mdd_recovery": worst["recovery"] if worst is not None else None,
+        "mdd_recover_days": worst["to_recover"] if worst is not None else None,
+        "pct_rank": (dd <= cur).mean() if cur < 0 else 1.0,
+        "underwater": (dd < 0).mean(),
+        "n_10": int((eps["depth"] <= -0.10).sum()), "n_20": int((eps["depth"] <= -0.20).sum()),
+        "n_thr": int((eps["depth"] <= -threshold).sum()),
+    }
+
+
+def fmt_date(d):
+    return "—" if d is None or pd.isna(d) else str(pd.Timestamp(d).date())
+
+
+def fmt_days(n):
+    if n is None or pd.isna(n):
+        return "—"
+    n = int(n)
+    return f"{n:,} d" if n < 365 else f"{n:,} d ({n / 365.25:.1f} y)"
+
+
+def run_drawdown_mode():
+    with st.sidebar:
+        with st.form("dd_form", border=False):
+            side_h("Tickers · one per line or comma-separated")
+            tk_text = st.text_area("Tickers", "QQQ\nSPY\nSCHD\nGLD", height=120, label_visibility="collapsed")
+            side_h("Period")
+            full = st.checkbox("Full history", True)
+            s4 = st.date_input("Start (if not full history)", date(2000, 1, 1),
+                               min_value=date(1970, 1, 1), key="s4")
+            side_h("Options")
+            basis = st.selectbox("Basis", ["Total return (dividends reinvested)", "Price only"], key="dd_basis")
+            thr = st.number_input("List drawdowns deeper than (%)", 1.0, 90.0, 10.0, step=1.0)
+            run = st.form_submit_button("Check drawdowns  ▶", type="primary", width="stretch")
+
+    if run:
+        try:
+            tickers = list(dict.fromkeys(
+                t.strip().upper() for t in tk_text.replace("\n", ",").replace(" ", ",").split(",") if t.strip()))
+            if not tickers:
+                raise ValueError("Enter at least one ticker.")
+            if len(tickers) > 12:
+                raise ValueError("Up to 12 tickers at a time.")
+            stats, errors = {}, []
+            with st.spinner("Loading market data…"):
+                for tk in tickers:
+                    try:
+                        stats[tk] = ticker_drawdown_stats(tk, fetch_history(tk), None if full else s4,
+                                                          basis.startswith("Total"), thr / 100)
+                    except Exception as e:
+                        errors.append(str(e))
+            if not stats:
+                raise ValueError(" ".join(errors) or "No data.")
+            st.session_state["dd"] = dict(stats=stats, errors=errors, basis=basis, thr=thr / 100)
+        except Exception as e:
+            st.session_state.pop("dd", None)
+            st.error(str(e))
+
+    S = st.session_state.get("dd")
+    if not S:
+        header("Drawdown Monitor", "How far is each ticker below its all-time high — and how bad has it been before?")
+        empty_state("Enter tickers in the sidebar and press <b>Check drawdowns</b>.<br>"
+                    "You'll see the current drop from the all-time high, the worst drawdown on record, "
+                    "how long recoveries took, and every major drawdown in history.")
+        return
+
+    stats, thr = S["stats"], S["thr"]
+    last = max(s["last"] for s in stats.values())
+    header("Drawdown Monitor", f"as of {last.date()} · {escape(S['basis'].lower())} · {len(stats)} tickers")
+    for e in S["errors"]:
+        st.warning(e)
+
+    # ---- cards
+    blocks = []
+    for i, (tk, s) in enumerate(stats.items()):
+        cells = [("From ATH", pct(s["cur"]), sign_cls(s["cur"])),
+                 ("Max DD", pct(s["mdd"]), "neg"),
+                 ("Since ATH", f"{s['days_since_ath']:,} d", ""),
+                 ("Price", f"${s['price']:,.2f}", "")]
+        c = "".join(f'<div><div class="k">{k}</div><div class="v {cl}">{v}</div></div>' for k, v, cl in cells)
+        blocks.append(f'<div class="bt-pf"><div class="name"><span class="dot" style="background:'
+                      f'{PALETTE[i % 6]}"></span>{escape(tk)}</div><div class="row">{c}</div></div>')
+    st.markdown(f'<div class="bt-grid" style="grid-template-columns: repeat(auto-fit, minmax(320px, 1fr))">'
+                f'{"".join(blocks)}</div>', unsafe_allow_html=True)
+
+    t1, t2, t3, t4 = st.tabs(["Overview", "Underwater", "Drawdown history", "Price vs. high"])
+
+    with t1:
+        names = list(stats)
+        fig = go.Figure()
+        fig.add_trace(go.Bar(x=names, y=[stats[n]["mdd"] for n in names], name="Worst on record",
+                             marker_color="rgba(251,113,133,0.30)", width=0.6,
+                             marker_line=dict(color=NEG, width=1)))
+        fig.add_trace(go.Bar(x=names, y=[stats[n]["cur"] for n in names], name="Current",
+                             marker_color=PALETTE[0], width=0.32,
+                             text=[pct(stats[n]["cur"]) for n in names], textposition="outside",
+                             textfont=dict(family="JetBrains Mono, monospace", color=TEXT)))
+        fig.update_layout(barmode="overlay", bargap=0.35)
+        chart(fig, "Current drawdown vs. worst drawdown on record", yfmt=".0%", height=380)
+
+        rows = [
+            ("Data from", lambda s: fmt_date(s["first"]), None),
+            ("Last close", lambda s: f"${s['price']:,.2f}", None),
+            ("All-time high date", lambda s: fmt_date(s["ath_date"]), None),
+            ("Current drawdown", lambda s: pct(s["cur"]), "cur"),
+            ("Days since all-time high", lambda s: fmt_days(s["days_since_ath"]), None),
+            ("Off 52-week high", lambda s: pct(s["off_52w"]), "off_52w"),
+            ("Current DD is worse than", lambda s: "at ATH" if s["cur"] >= 0 else
+                f"{(1 - s['pct_rank']) * 100:.0f}% of days", None),
+            ("Max drawdown", lambda s: pct(s["mdd"]), "mdd"),
+            ("Max DD peak → bottom", lambda s: f"{fmt_date(s['mdd_peak'])} → {fmt_date(s['mdd_trough'])}", None),
+            ("Max DD recovered on", lambda s: "not yet" if s["mdd_recovery"] is None or pd.isna(s["mdd_recovery"])
+                else fmt_date(s["mdd_recovery"]), None),
+            ("Bottom → recovery", lambda s: fmt_days(s["mdd_recover_days"]), None),
+            ("Time spent below a prior high", lambda s: f"{s['underwater'] * 100:.0f}%", None),
+            ("Drawdowns ≥ 10%", lambda s: f"{s['n_10']}", None),
+            ("Drawdowns ≥ 20%", lambda s: f"{s['n_20']}", None),
+        ]
+        head = "<th>Metric</th>" + "".join(f"<th>{escape(n)}</th>" for n in names)
+        body = []
+        for label, f, key in rows:
+            cells = "".join(f'<td class="{sign_cls(stats[n][key]) if key else ""}">{f(stats[n])}</td>'
+                            for n in names)
+            body.append(f"<tr><td>{label}</td>{cells}</tr>")
+        st.markdown(table_html(head, "".join(body)), unsafe_allow_html=True)
+        st.markdown('<div class="bt-note">"Current DD is worse than X% of days" compares today\'s drawdown with '
+                    'every trading day in the ticker\'s history. Tickers keep their own history lengths, so '
+                    'compare max drawdowns with care (an ETF launched in 2011 never saw 2008).</div>',
+                    unsafe_allow_html=True)
+
+    with t2:
+        common = st.toggle("Align to common start date", False, key="dd_common")
+        start_c = max(s["first"] for s in stats.values()) if common else None
+        fig = go.Figure()
+        for i, (tk, s) in enumerate(stats.items()):
+            ser = s["series"]
+            if start_c is not None:
+                ser = ser[ser.index >= start_c]
+                ddc = ser / ser.cummax() - 1
+            else:
+                ddc = s["dd"]
+            fig.add_trace(go.Scatter(x=ddc.index, y=ddc, name=tk, line=dict(color=PALETTE[i % 6], width=1.3)))
+        chart(fig, "Underwater chart — drop from the running high", yfmt=".0%", height=440)
+
+    with t3:
+        pick = st.selectbox("Ticker", list(stats), key="dd_pick_hist")
+        eps = stats[pick]["episodes"]
+        big = eps[eps["depth"] <= -thr].sort_values("depth").reset_index(drop=True)
+        st.markdown(f"**{escape(pick)}** · {len(big)} drawdowns deeper than {thr * 100:.0f}% "
+                    f"since {fmt_date(stats[pick]['first'])}")
+        if len(big):
+            head = ("<th>#</th><th>Peak</th><th>Bottom</th><th>Depth</th><th>Peak → bottom</th>"
+                    "<th>Recovered</th><th>Bottom → recovery</th><th>Total length</th>")
+            body = []
+            for i, r in big.iterrows():
+                rec = fmt_date(r["recovery"]) if r["recovery"] is not None and not pd.isna(r["recovery"]) \
+                    else '<span class="neg">ongoing</span>'
+                body.append(
+                    f"<tr><td>{i + 1}</td><td>{fmt_date(r['peak'])}</td><td>{fmt_date(r['trough'])}</td>"
+                    f'<td class="neg">{pct(r["depth"])}</td><td>{fmt_days(r["to_bottom"])}</td>'
+                    f"<td>{rec}</td><td>{fmt_days(r['to_recover'])}</td><td>{fmt_days(r['length'])}</td></tr>")
+            st.markdown(table_html(head, "".join(body)), unsafe_allow_html=True)
+            rec_done = big["to_recover"].dropna()
+            if len(rec_done):
+                st.markdown(f'<div class="bt-note">Median time from bottom back to the old high: '
+                            f'{fmt_days(rec_done.median())}. Longest: {fmt_days(rec_done.max())}.</div>',
+                            unsafe_allow_html=True)
+        else:
+            st.info("No drawdowns that deep in this period. Lower the threshold in the sidebar.")
+
+    with t4:
+        pick = st.selectbox("Ticker", list(stats), key="dd_pick_price")
+        s = stats[pick]
+        log = st.toggle("Log scale", True, key="dd_log")
+        ser = s["series"]
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=ser.index, y=ser.cummax(), name="Running high",
+                                 line=dict(color=MUTED, width=1, dash="dot")))
+        fig.add_trace(go.Scatter(x=ser.index, y=ser, name=pick, line=dict(color=PALETTE[0], width=1.6),
+                                 fill="tonexty", fillcolor="rgba(251,113,133,0.15)"))
+        eps = s["episodes"]
+        for _, r in eps[eps["depth"] <= -thr].iterrows():
+            end = r["recovery"] if r["recovery"] is not None and not pd.isna(r["recovery"]) else ser.index[-1]
+            fig.add_vrect(x0=r["peak"], x1=end, fillcolor="rgba(251,113,133,0.06)", line_width=0)
+        title = "Growth of $1 (dividends reinvested)" if S["basis"].startswith("Total") else "Price"
+        chart(fig, f"{title} vs. running high — shaded: drawdowns deeper than {thr * 100:.0f}%",
+              yfmt="$,.2f" if not S["basis"].startswith("Total") else ",.2f", log=log, height=460)
+
+
+# ===========================================================================
+# Mode 5: Methodology
 # ===========================================================================
 
 def run_methodology():
@@ -958,6 +1208,9 @@ def run_methodology():
   ex-date and immediately buy the growth portfolio. Growth-portfolio dividends are reinvested.
 - **Weekday DCA**: the same dollar amount buys one ticker every Monday, every Tuesday, … every Friday
   (or every other week). If the market is closed, the buy rolls to the next trading day.
+- **Drawdown Monitor**: each ticker uses its full available history (or your start date). A drawdown starts
+  when value falls below its previous high and ends when that high is regained. "Total return" includes
+  reinvested dividends; "Price only" uses the split-adjusted closing price.
 
 #### Metrics
 - **CAGR** — time-weighted annual growth rate (strips out the effect of contributions).
@@ -980,5 +1233,7 @@ elif mode == "Income → Growth":
     run_income_mode()
 elif mode == "Weekday DCA":
     run_weekday_mode()
+elif mode == "Drawdown Monitor":
+    run_drawdown_mode()
 else:
     run_methodology()

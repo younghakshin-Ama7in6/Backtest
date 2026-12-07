@@ -18,6 +18,11 @@ A personal portfolio backtesting site, similar to testfol.io, built with Streaml
 - Compare IRR, average cost per share and value per $1 invested; see how the gap evolves over time
 - Year-by-year table showing which weekday had the cheapest average buy price
 
+**Drawdown Monitor**
+- Enter up to 12 tickers: current drop from all-time high, days since the high, distance from 52-week high
+- Worst drawdown on record with peak, bottom and recovery dates; share of history spent below a prior high
+- Underwater chart, full list of past drawdowns beyond a threshold, price vs. running high (total return or price only)
+
 Data comes from Yahoo Finance via `yfinance`. Taxes and fees are not modeled. Past performance does not guarantee future results.
 
 ---
