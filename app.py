@@ -94,6 +94,18 @@ table.bt-table tr:hover td {{ background: rgba(34,211,238,0.04); }}
 </style>
 """, unsafe_allow_html=True)
 
+DD_DEFAULT_TICKERS = ["QLD", "QQQ", "VOO", "ANT", "SPCX", "NVDA", "IBIT", "TSLA", "PLTR", "GOOGL"]
+
+
+def years_ago(n, today=None):
+    """Same calendar day n years back (Feb 29 -> Feb 28)."""
+    t = today or date.today()
+    try:
+        return t.replace(year=t.year - n)
+    except ValueError:
+        return t.replace(year=t.year - n, day=28)
+
+
 FREQ = {"None": None, "Weekly": "W", "Monthly": "M", "Quarterly": "Q", "Annually": "Y"}
 
 
@@ -977,7 +989,7 @@ def drawdown_episodes(s):
 
 def ticker_drawdown_stats(tk, h, start, total_return, threshold):
     h = h[h.index >= pd.Timestamp(start)] if start else h
-    if len(h) < 20:
+    if len(h) < 5:  # new listings (e.g. a recent IPO) still show with a few weeks of data
         raise ValueError(f"Not enough data for {tk} in the selected period.")
     C, D = h["Close"], h["Dividends"]
     if total_return:
@@ -1022,11 +1034,10 @@ def run_drawdown_mode():
     with st.sidebar:
         with st.form("dd_form", border=False):
             side_h("Tickers · one per line or comma-separated")
-            tk_text = st.text_area("Tickers", "QQQ\nSPY\nSCHD\nGLD", height=120, label_visibility="collapsed")
-            side_h("Period")
-            full = st.checkbox("Full history", True)
-            s4 = st.date_input("Start (if not full history)", date(2000, 1, 1),
-                               min_value=date(1970, 1, 1), key="s4")
+            tk_text = st.text_area("Tickers", "\n".join(DD_DEFAULT_TICKERS), height=240, label_visibility="collapsed")
+            side_h("Period · default: last 5 years")
+            s4 = st.date_input("Start", years_ago(5), min_value=date(1970, 1, 1), key="s4")
+            full = st.checkbox("Use full history instead", False)
             side_h("Options")
             basis = st.selectbox("Basis", ["Total return (dividends reinvested)", "Price only"], key="dd_basis")
             thr = st.number_input("List drawdowns deeper than (%)", 1.0, 90.0, 10.0, step=1.0)
