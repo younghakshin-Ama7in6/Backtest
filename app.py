@@ -463,7 +463,7 @@ def chart(fig, title, yfmt="$,.0f", log=False, height=440):
         hoverlabel=dict(bgcolor=PANEL, bordercolor=BORDER, font=dict(family="JetBrains Mono", color=TEXT)),
     )
     fig.update_yaxes(tickformat=yfmt, gridcolor="rgba(148,163,184,0.10)", zeroline=False,
-                     type="log" if log else "linear", linecolor=BORDER)
+                     type="log" if log else "-", linecolor=BORDER)  # "-": auto, so category axes stay categories
     if log:  # label only 1-2-5 steps so minor ticks don't pile up
         fig.update_yaxes(tickformat=("$" if "$" in yfmt else "") + ",~g", dtick="D2")
     fig.update_xaxes(gridcolor="rgba(148,163,184,0.06)", linecolor=BORDER, showspikes=True,
@@ -1001,13 +1001,19 @@ def ticker_drawdown_stats(tk, h, start, total_return, threshold):
     worst = eps.loc[eps["depth"].idxmin()] if len(eps) else None
     cur = dd.iloc[-1]
     ath_date = s.idxmax()
-    last_252 = s.iloc[-252:]
+    # 52-week range on the actual (split-adjusted) price, the way quote pages show it
+    yr = C[C.index > C.index[-1] - pd.Timedelta(days=365)]
+    lo52, hi52 = yr.min(), yr.max()
     return {
         "ticker": tk, "series": s, "dd": dd, "close": C, "episodes": eps,
         "first": s.index[0], "last": s.index[-1], "price": C.iloc[-1],
         "ath_date": ath_date, "cur": cur,
         "days_since_ath": (s.index[-1] - ath_date).days,
-        "off_52w": s.iloc[-1] / last_252.max() - 1,
+        "off_52w": C.iloc[-1] / hi52 - 1,
+        "lo52": lo52, "hi52": hi52, "up_52w": C.iloc[-1] / lo52 - 1,
+        "pos52": (C.iloc[-1] - lo52) / (hi52 - lo52) if hi52 > lo52 else 1.0,
+        "lo52_date": yr.idxmin(), "hi52_date": yr.idxmax(),
+        "short52": (C.index[-1] - C.index[0]).days < 360,
         "mdd": dd.min(), "mdd_peak": worst["peak"] if worst is not None else None,
         "mdd_trough": worst["trough"] if worst is not None else None,
         "mdd_recovery": worst["recovery"] if worst is not None else None,
@@ -1108,12 +1114,41 @@ def run_drawdown_mode():
         fig.update_layout(barmode="overlay", bargap=0.35)
         chart(fig, "Current drawdown vs. worst drawdown on record", yfmt=".0%", height=380)
 
+        # 52-week range: where today's price sits between the 52-week low (0%) and high (100%)
+        rn = names[::-1]
+        pos = [stats[n]["pos52"] for n in rn]
+        hover = [f"<b>{escape(n)}</b><br>52w low ${stats[n]['lo52']:,.2f} ({fmt_date(stats[n]['lo52_date'])})"
+                 f"<br>52w high ${stats[n]['hi52']:,.2f} ({fmt_date(stats[n]['hi52_date'])})"
+                 f"<br>Now ${stats[n]['price']:,.2f} · {pct(stats[n]['up_52w'], signed=True)} from low"
+                 f"{'<br>Less than a year of data' if stats[n]['short52'] else ''}" for n in rn]
+        fig = go.Figure()
+        fig.add_trace(go.Bar(y=rn, x=[1] * len(rn), orientation="h", width=0.32, showlegend=False,
+                             marker_color="rgba(148,163,184,0.16)", hoverinfo="skip"))
+        fig.add_trace(go.Bar(y=rn, x=pos, orientation="h", width=0.32, showlegend=False,
+                             marker_color="rgba(34,211,238,0.35)", hoverinfo="skip"))
+        fig.add_trace(go.Scatter(
+            y=rn, x=pos, mode="markers+text", showlegend=False,
+            marker=dict(size=13, color=PALETTE[0], line=dict(color=BG, width=2)),
+            text=[f"{p * 100:.0f}%" + ("*" if stats[n]["short52"] else "") for p, n in zip(pos, rn)],
+            textposition="middle right", textfont=dict(family="JetBrains Mono, monospace", color=TEXT, size=12),
+            hovertext=hover, hoverinfo="text"))
+        fig.update_layout(barmode="overlay", hovermode="closest")
+        fig.update_xaxes(range=[-0.02, 1.12], tickvals=[0, 0.5, 1], ticktext=["52-week low", "mid", "52-week high"],
+                         showspikes=False)
+        chart(fig, "Where the price sits in its 52-week range", yfmt="", height=70 + 36 * len(rn))
+        if any(stats[n]["short52"] for n in names):
+            st.markdown('<div class="bt-note">* Less than a year of trading: the range covers the time since '
+                        'listing.</div>', unsafe_allow_html=True)
+
         rows = [
             ("Data from", lambda s: fmt_date(s["first"]), None),
             ("Last close", lambda s: f"${s['price']:,.2f}", None),
             ("All-time high date", lambda s: fmt_date(s["ath_date"]), None),
             ("Current drawdown", lambda s: pct(s["cur"]), "cur"),
             ("Days since all-time high", lambda s: fmt_days(s["days_since_ath"]), None),
+            ("52-week range", lambda s: f"${s['lo52']:,.2f} – ${s['hi52']:,.2f}", None),
+            ("Position in 52-week range", lambda s: f"{s['pos52'] * 100:.0f}%", None),
+            ("Up from 52-week low", lambda s: pct(s["up_52w"]), "up_52w"),
             ("Off 52-week high", lambda s: pct(s["off_52w"]), "off_52w"),
             ("Current DD is worse than", lambda s: "at ATH" if s["cur"] >= 0 else
                 f"{(1 - s['pct_rank']) * 100:.0f}% of days", None),
